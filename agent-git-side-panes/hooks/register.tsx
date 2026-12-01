@@ -1,12 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { AgentSnap, GitFile, GitInfo, SessionFile } from '../types'
+import type { AgentSnap, GitFile, GitInfo, PrCheck, PrDecision, PrInfo, SessionFile } from '../types'
 
 const PANE = 'side-panes'
 const MAX_AGENTS = 6
 const MAX_FILES = 10
+const MAX_CHECKS = 6
 const DONE = ['completed', 'failed', 'killed']
+const SPARK = ['✢', '✳', '✶', '✻', '✽']
+const CLAUDE_ORANGE = '#D97757'
+const PR_FIELDS = 'number,title,url,isDraft,statusCheckRollup,reviewDecision,latestReviews'
+
 
 const agents = atom({ plugin: 'side-panes', key: 'agents' } as const, [], {
   shape: 'agents-1',
@@ -20,6 +25,17 @@ const filesAtom = atom({ plugin: 'side-panes', key: 'files' } as const, [], {
   shape: 'files-1',
 })
 const FILE_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit']
+const prAtom = atom(
+  { plugin: 'side-panes', key: 'pr' } as const,
+  { status: 'loading', checks: [], review: { decision: 'NONE', reviewers: [] }, checkedAt: 0 },
+  { shape: 'pr-1' },
+)
+
+export const sparkOf = (status: string, now = Date.now()) =>
+  DONE.includes(status) ? '✻' : SPARK[Math.floor(now / 2000) % SPARK.length]!
+export const sparkColor = (status: string) =>
+  status === 'completed' ? 'green' : status === 'failed' ? 'red' : status === 'killed' ? 'gray' : CLAUDE_ORANGE
+
 
 const fmtTok = (n: number) => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n))
 const fmtTime = (ms: number) => {
@@ -30,7 +46,108 @@ const bar = (pct: number, width = 10) => {
   const n = Math.min(width, Math.round((pct / 100) * width))
   return '█'.repeat(n) + '░'.repeat(width - n)
 }
+const CHECK = {
+  pass: { icon: '✓', color: 'green' },
+  fail: { icon: '✗', color: 'red' },
+  pending: { icon: '●', color: 'yellow' },
+  skipped: { icon: '-', color: undefined },
+} as const
+const REVIEW: Record<PrDecision, { label: string; color?: string }> = {
+  APPROVED: { label: '✓ Approved', color: 'green' },
+  CHANGES_REQUESTED: { label: '✗ Changes requested', color: 'red' },
+  COMMENTED: { label: '» Commented', color: 'yellow' },
+  REVIEW_REQUIRED: { label: '○ Review required' },
+  NONE: { label: '○ No reviews yet' },
+}
 const clip = (s: string, w: number) => (s.length > w ? '…' + s.slice(s.length - w + 1) : s)
+
+const clipEnd = (s: string, w: number) => (s.length > w ? s.slice(0, Math.max(0, w - 1)) + '…' : s)
+
+export type TreeRow = { prefix: string; name: string; file?: GitFile }
+type Node = { dirs: Map<string, Node>; files: GitFile[] }
+
+const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true })
+
+/** Changed files as tree rows: dirs first, then files, single-child dir chains folded. */
+export const buildTree = (files: GitFile[]): TreeRow[] => {
+  const root: Node = { dirs: new Map(), files: [] }
+  for (const f of files) {
+    const parts = f.path.split('/').filter(Boolean)
+    let n = root
+    for (const d of parts.slice(0, -1)) {
+      if (!n.dirs.has(d)) n.dirs.set(d, { dirs: new Map(), files: [] })
+      n = n.dirs.get(d)!
+    }
+    n.files.push(f)
+  }
+  const rows: TreeRow[] = []
+  const walk = (n: Node, prefix: string) => {
+    const kids: { name: string; node?: Node; file?: GitFile }[] = [
+      ...[...n.dirs.keys()].sort(byName).map(k => {
+        let name = k
+        let node = n.dirs.get(k)!
+        while (node.files.length === 0 && node.dirs.size === 1) {
+          const [sub, child] = [...node.dirs][0]!
+          name += '/' + sub
+          node = child
+        }
+        return { name: name + '/', node }
+      }),
+      ...[...n.files]
+        .sort((a, b) => byName(a.path.split('/').pop()!, b.path.split('/').pop()!))
+        .map(f => ({ name: f.path.split('/').pop() ?? f.path, file: f })),
+    ]
+    kids.forEach((k, i) => {
+      const last = i === kids.length - 1
+      rows.push({ prefix: prefix + (last ? '└── ' : '├── '), name: k.name, file: k.file })
+      if (k.node) walk(k.node, prefix + (last ? '    ' : '│   '))
+    })
+  }
+  walk(root, '')
+  return rows
+}
+
+const checkState = (c: any): PrCheck['state'] => {
+  if (c?.__typename === 'StatusContext' || (c?.state && !c?.status)) {
+    const s = String(c.state).toUpperCase()
+    return s === 'SUCCESS' ? 'pass' : s === 'FAILURE' || s === 'ERROR' ? 'fail' : 'pending'
+  }
+  if (String(c?.status).toUpperCase() !== 'COMPLETED') return 'pending'
+  const k = String(c?.conclusion).toUpperCase()
+  if (k === 'SUCCESS') return 'pass'
+  if (k === 'SKIPPED' || k === 'NEUTRAL') return 'skipped'
+  return 'fail'
+}
+
+/** `gh pr view --json …` output to the pane's PR state. */
+export const parsePr = (raw: any, now = Date.now()): PrInfo => {
+  const checks: PrCheck[] = (raw?.statusCheckRollup ?? []).map((c: any) => ({
+    name: String(c?.name || c?.context || 'check'),
+    state: checkState(c),
+  }))
+  const reviewers = (raw?.latestReviews ?? []).map((r: any) => ({
+    login: String(r?.author?.login ?? '?'),
+    state: String(r?.state ?? ''),
+  }))
+  const d = String(raw?.reviewDecision ?? '')
+  const decision: PrDecision =
+    d === 'APPROVED' || d === 'CHANGES_REQUESTED' || d === 'REVIEW_REQUIRED'
+      ? d
+      : reviewers.some((r: { state: string }) => r.state === 'COMMENTED')
+        ? 'COMMENTED'
+        : 'NONE'
+  return {
+    status: 'ok',
+    number: raw?.number,
+    title: raw?.title,
+    url: raw?.url,
+    isDraft: !!raw?.isDraft,
+    checks,
+    review: { decision, reviewers },
+    checkedAt: now,
+  }
+}
+
 
 export const parseNumstat = (out: string) => {
   const m = new Map<string, { add: number; del: number }>()
@@ -124,6 +241,43 @@ const refreshGit = async ($: any) => {
   await set({ isRepo: true, branch, root, files })
 }
 
+let prBusy = false
+const refreshPr = async ($: any) => {
+  if (prBusy) return
+  prBusy = true
+  const empty = { checks: [], review: { decision: 'NONE' as const, reviewers: [] } }
+  try {
+    const repo = await $.session.repo()
+    let info: PrInfo
+    if (!repo) {
+      info = { status: 'none', ...empty, checkedAt: Date.now() }
+    } else {
+      let r: { exitCode: number | null; stdout: string; stderr: string } | undefined
+      try {
+        r = await $.process.run(['gh', 'pr', 'view', '--json', PR_FIELDS], { cwd: repo.root })
+      } catch {
+        r = undefined
+      }
+      const now = Date.now()
+      if (!r) info = { status: 'no-gh', ...empty, checkedAt: now, error: 'gh CLI not found' }
+      else if (r.exitCode === 0) {
+        try {
+          info = parsePr(JSON.parse(r.stdout), now)
+        } catch {
+          info = { status: 'error', ...empty, checkedAt: now, error: 'could not read gh output' }
+        }
+      } else if (/no pull requests? found|no open pull requests|no git remotes|none of the git remotes/i.test(r.stderr))
+        info = { status: 'none', ...empty, checkedAt: now }
+      else if (/auth|logged in|gh auth login|command not found|not found: gh/i.test(r.stderr))
+        info = { status: 'no-gh', ...empty, checkedAt: now, error: r.stderr.trim().split('\n')[0] }
+      else info = { status: 'error', ...empty, checkedAt: now, error: r.stderr.trim().split('\n')[0] }
+    }
+    await update($, prAtom, () => info)
+  } finally {
+    prBusy = false
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -133,6 +287,8 @@ export const register: Register = on => {
     void open($, false)
     $.clock.every(2000, () => void refreshAgents($).catch(() => {}))
     $.clock.every(3000, () => void refreshGit($).catch(() => {}))
+    $.clock.every(10000, () => void refreshPr($).catch(() => {}))
+    void refreshPr($).catch(() => {})
     void refreshAgents($).catch(() => {})
     void refreshGit($).catch(() => {})
     return next(e)
@@ -161,6 +317,9 @@ export const register: Register = on => {
       })
     }
     void refreshGit($).catch(() => {})
+    const ev = e as any
+    const cmd = String(ev.command ?? ev.input?.command ?? '')
+    if (ev.tool === 'Bash' && /\bgh\s+pr\b|\bgit\s+push\b/.test(cmd)) void refreshPr($).catch(() => {})
     return out
   })
 
@@ -179,6 +338,19 @@ export const register: Register = on => {
     const relOf = (f: string) => (g.root && f.startsWith(g.root + '/') ? f.slice(g.root.length + 1) : f)
     const add = rows.reduce((n, f) => n + f.add, 0)
     const del = rows.reduce((n, f) => n + f.del, 0)
+    const pr = await read($, prAtom)
+    const treeRows: TreeRow[] = []
+    let nFiles = 0
+    for (const r of buildTree(rows.map(f => ({ code: f.code, path: relOf(f.path), add: f.add, del: f.del })))) {
+      if (r.file && ++nFiles > MAX_FILES) break
+      treeRows.push(r)
+    }
+    // drop trailing dir rows whose files were all cut
+    while (treeRows.length && !treeRows[treeRows.length - 1]!.file) treeRows.pop()
+    const order = { fail: 0, pending: 1, pass: 2, skipped: 3 }
+    const checks = [...pr.checks].sort((a, b) => order[a.state] - order[b.state])
+    const count = (st: PrCheck['state']) => pr.checks.filter(c => c.state === st).length
+    const ago = pr.checkedAt ? `updated ${fmtTime(now - pr.checkedAt)} ago` : ''
     const colorOf = (c: string) =>
       c === 'M' ? 'yellow' : c === 'A' || c === '?' ? 'green' : c === 'D' ? 'red' : 'cyan'
     return (
@@ -194,7 +366,8 @@ export const register: Register = on => {
           return (
             <Box flexDirection="column" marginTop={1}>
               <Text dimColor={done} bold={!done}>
-                {clip(`${a.status === 'failed' || a.status === 'killed' ? '💀' : done ? '💾' : '👾'} ${a.type} · ${fmtTime((a.endTime ?? now) - a.startTime)}`, cols)}
+                <Text color={sparkColor(a.status)} dimColor={false}>{sparkOf(a.status, now)}</Text>
+                {' ' + clipEnd(`${a.type} · ${fmtTime((a.endTime ?? now) - a.startTime)}`, cols - 2)}
               </Text>
               <Text dimColor>{clip(a.description, w + 4)}</Text>
               <Text dimColor={done}>
@@ -219,18 +392,23 @@ export const register: Register = on => {
           </Box>
         )}
         <Box flexDirection="column" marginTop={1}>
-          <Text bold>{clip(`FILES · ${g.isRepo ? g.branch || 'detached' : 'no repository'}`, cols)}</Text>
+          <Text bold>{clip(`⎇ FILES · ${g.isRepo ? g.branch || 'detached' : 'no repository'}`, cols)}</Text>
           {rows.length === 0 && <Text dimColor>No files changed this session.</Text>}
-          {rows.slice(0, MAX_FILES).map(f => (
-            <Text>
-              <Text color={colorOf(f.code)}>{f.code}</Text> {clip(relOf(f.path), w)}
-              {(f.add || f.del) > 0 && (
-                <Text dimColor>
-                  {' '}+{f.add} −{f.del}
-                </Text>
-              )}
-            </Text>
-          ))}
+          {treeRows.map(r => {
+            const maxPre = Math.max(4, cols - 10)
+            const prefix = r.prefix.length > maxPre ? '…' + r.prefix.slice(-(maxPre - 1)) : r.prefix
+            if (!r.file) return <Text dimColor>{clip(prefix + r.name, cols)}</Text>
+            const f = r.file
+            const stat = (f.add || f.del) > 0 ? ` +${f.add} −${f.del}` : ''
+            const room = Math.max(4, cols - prefix.length - 2 - stat.length)
+            return (
+              <Text>
+                <Text dimColor>{prefix}</Text>
+                <Text color={colorOf(f.code)}>{f.code}</Text> {clip(r.name, room)}
+                {stat && <Text dimColor>{stat}</Text>}
+              </Text>
+            )
+          })}
           {rows.length > MAX_FILES && <Text dimColor>+{rows.length - MAX_FILES} more</Text>}
           {rows.length > 0 && (
             <Text dimColor>
@@ -240,6 +418,58 @@ export const register: Register = on => {
           {rows.length > 0 && (
             <Box marginTop={1}>
               <Button onPress={() => update($, filesAtom, () => [])}>clear files</Button>
+            </Box>
+          )}
+        </Box>
+        <Box flexDirection="column" marginTop={1}>
+          <Text bold>
+            {clipEnd(
+              pr.status === 'ok'
+                ? `⇅ PR #${pr.number}${pr.isDraft ? ' (draft)' : ''} · ${pr.title ?? ''}`
+                : '⇅ PULL REQUEST',
+              cols,
+            )}
+          </Text>
+          {!g.isRepo && <Text dimColor>Not a git repository.</Text>}
+          {g.isRepo && pr.status === 'loading' && <Text dimColor>Loading…</Text>}
+          {g.isRepo && pr.status === 'none' && <Text dimColor>No PR for this branch.</Text>}
+          {g.isRepo && pr.status === 'no-gh' && (
+            <Text dimColor>{clip('gh not available / not authenticated.', cols)}</Text>
+          )}
+          {g.isRepo && pr.status === 'error' && <Text color="red">{clip(`gh error: ${pr.error ?? '?'}`, cols)}</Text>}
+          {g.isRepo && pr.status === 'ok' && (
+            <Box flexDirection="column">
+              <Box flexDirection="column" marginTop={1}>
+                <Text bold>
+                  {'Workflows '}
+                  <Text color="green">✓{count('pass')}</Text> <Text color="red">✗{count('fail')}</Text>{' '}
+                  <Text color="yellow">●{count('pending')}</Text>
+                </Text>
+                {pr.checks.length === 0 && <Text dimColor>No checks.</Text>}
+                {checks.slice(0, MAX_CHECKS).map(c => (
+                  <Text dimColor={c.state === 'skipped'}>
+                    <Text color={CHECK[c.state].color}>{CHECK[c.state].icon}</Text> {clip(c.name, cols - 2)}
+                  </Text>
+                ))}
+                {checks.length > MAX_CHECKS && <Text dimColor>+{checks.length - MAX_CHECKS} more</Text>}
+                <Box flexDirection="row">
+                  <Button onPress={() => void refreshPr($).catch(() => {})}>refresh</Button>
+                  <Text dimColor> {ago}</Text>
+                </Box>
+              </Box>
+              <Box flexDirection="column" marginTop={1}>
+                <Text bold>Code review</Text>
+                <Text color={REVIEW[pr.review.decision].color} dimColor={REVIEW[pr.review.decision].color === undefined}>
+                  {clip(REVIEW[pr.review.decision].label, cols)}
+                </Text>
+                {pr.review.reviewers.slice(0, 5).map(r => (
+                  <Text dimColor>{clip(`  ${r.login}: ${r.state.toLowerCase().replace('_', ' ')}`, cols)}</Text>
+                ))}
+                <Box flexDirection="row">
+                  <Button onPress={() => void refreshPr($).catch(() => {})}>refresh</Button>
+                  <Text dimColor> {ago}</Text>
+                </Box>
+              </Box>
             </Box>
           )}
         </Box>

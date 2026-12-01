@@ -197,16 +197,45 @@ const refreshAgents = async ($: any) => {
   })
 }
 
-const refreshGit = async ($: any) => {
+const toplevel = async ($: any, cwd: string): Promise<string | null> => {
+  try {
+    const r = await $.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd })
+    const top = r.exitCode === 0 ? r.stdout.trim() : ''
+    return top || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The git working tree the session works in. `$.session.repo().root` is the
+ * main working tree even inside a linked worktree (and a bare repo's folder in
+ * a bare + worktrees layout, where `git status` fails), so ask git from the
+ * session's directory, then from the most recently edited file's folder.
+ */
+export const workTree = async ($: any, mine: SessionFile[] = []): Promise<string | null> => {
+  const cwd: string = await $.session.cwd()
+  const fromCwd = await toplevel($, cwd)
+  if (fromCwd) return fromCwd
+  const latest = [...mine].sort((a, b) => b.last - a.last)[0]
+  if (latest) {
+    const dir = latest.path.slice(0, latest.path.lastIndexOf('/')) || '/'
+    const fromFile = await toplevel($, dir)
+    if (fromFile) return fromFile
+  }
   const repo = await $.session.repo()
+  return repo ? repo.root : null
+}
+
+const refreshGit = async ($: any) => {
   const mine: SessionFile[] = await read($, filesAtom)
   const set = (info: GitInfo) =>
     update($, gitAtom, (old: GitInfo) => (JSON.stringify(old) === JSON.stringify(info) ? old : info))
-  if (!repo) {
+  const root = await workTree($, mine)
+  if (!root) {
     await set({ isRepo: false, branch: '', root: '', files: [] })
     return
   }
-  const root: string = repo.root
   const run = (argv: string[]) => $.process.run(argv, { cwd: root })
   const br = await run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'])
   const branch = br.exitCode === 0 ? br.stdout.trim() : 'no commits'
@@ -247,14 +276,14 @@ const refreshPr = async ($: any) => {
   prBusy = true
   const empty = { checks: [], review: { decision: 'NONE' as const, reviewers: [] } }
   try {
-    const repo = await $.session.repo()
+    const root = await workTree($, await read($, filesAtom))
     let info: PrInfo
-    if (!repo) {
+    if (!root) {
       info = { status: 'none', ...empty, checkedAt: Date.now() }
     } else {
       let r: { exitCode: number | null; stdout: string; stderr: string } | undefined
       try {
-        r = await $.process.run(['gh', 'pr', 'view', '--json', PR_FIELDS], { cwd: repo.root })
+        r = await $.process.run(['gh', 'pr', 'view', '--json', PR_FIELDS], { cwd: root })
       } catch {
         r = undefined
       }

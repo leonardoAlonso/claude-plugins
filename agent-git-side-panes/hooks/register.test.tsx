@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { buildTree, parsePr } from './register'
+import { buildTree, parsePr, workTree } from './register'
 
 const PANE = (cols: number) =>
   ({
@@ -289,4 +289,24 @@ test('narrow widths keep PR rows within the pane', async ($, on) => {
     const t = await ui.find({ type: 'Text', text: /^⇅ PR #12/ })
     expect(t!.text.length).toBeLessThanOrEqual(cols)
   })
+})
+
+test('workTree resolves the linked worktree, not the main/bare root', async () => {
+  const fake = (tops: Record<string, string>, cwd: string) => ({
+    session: { cwd: async () => cwd, repo: async () => ({ root: '/bare', remote: null }) },
+    process: {
+      run: async (_argv: string[], o: { cwd: string }) =>
+        tops[o.cwd] ? { exitCode: 0, stdout: tops[o.cwd] + '\n', stderr: '' } : { exitCode: 128, stdout: '', stderr: 'fatal' },
+    },
+  })
+  // session moved into the worktree
+  expect(await workTree(fake({ '/bare/wt': '/bare/wt' }, '/bare/wt'))).toBe('/bare/wt')
+  // session still at the bare root: fall back to the latest edited file's worktree
+  const files = [
+    { path: '/bare/old/a.py', edits: 1, last: 1 },
+    { path: '/bare/wt/pkg/b.py', edits: 1, last: 2 },
+  ]
+  expect(await workTree(fake({ '/bare/wt/pkg': '/bare/wt' }, '/bare'), files)).toBe('/bare/wt')
+  // nothing resolves: session repo root
+  expect(await workTree(fake({}, '/bare'))).toBe('/bare')
 })

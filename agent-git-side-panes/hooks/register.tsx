@@ -275,6 +275,11 @@ const refreshGit = async ($: any) => {
   await set({ isRepo: true, branch, root, files })
 }
 
+export const openUrl = async ($: any, url: string) => {
+  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open'
+  await $.process.run([cmd, url], { cwd: '/' })
+}
+
 let prBusy = false
 const refreshPr = async ($: any) => {
   if (prBusy) return
@@ -510,6 +515,11 @@ export const register: Register = on => {
                   <Button onPress={() => void refreshPr($).catch(() => {})}>refresh</Button>
                   <Text dimColor> {ago}</Text>
                 </Box>
+                {pr.url && (
+                  <Box flexDirection="row">
+                    <Button onPress={() => void openUrl($, pr.url!).catch(() => {})}>open in browser ↗</Button>
+                  </Box>
+                )}
               </Box>
               <Box flexDirection="column" marginTop={1}>
                 <Text bold>Code review</Text>

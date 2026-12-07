@@ -241,7 +241,7 @@ test('PR with checks and approved review', async ($, on) => {
     await has(ui, /^⇅ PR #12 · Add/)
     await has(ui, /^Workflows ✓1 ✗1 ●1$/)
     await has(ui, /✓ Approved/)
-    expect((await ui.findAll({ type: 'Button' })).length).toBe(2)
+    expect((await ui.findAll({ type: 'Button' })).length).toBe(3)
   })
   const ui = await $.ui.mount({ ...PANE(40), surface: 'terminal' })
   const rows = (await ui.findAll({ type: 'Text', text: /^[✓✗●] (build|e2e|lint)$/ })).map((t: any) => t.text)

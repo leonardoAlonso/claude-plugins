@@ -275,9 +275,25 @@ const refreshGit = async ($: any) => {
   await set({ isRepo: true, branch, root, files })
 }
 
-export const openUrl = async ($: any, url: string) => {
-  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open'
-  await $.process.run([cmd, url], { cwd: '/' })
+export const openCommand = (platform?: string, url = ''): string[] =>
+  platform === 'windows' ? ['cmd.exe', '/c', 'start', '', url]
+  : platform === 'wsl' ? ['wslview', url]
+  : platform === 'linux' ? ['xdg-open', url]
+  : ['open', url]
+
+/** Opens `url` in the browser; when that fails, copies it so it can be pasted. */
+export const openUrl = async ($: any, url: string, surface?: string) => {
+  let why = ''
+  try {
+    const { platform } = await $.session.info()
+    const r = await $.process.run(openCommand(platform, url), { cwd: '/' })
+    if (r.exitCode === 0) return
+    why = r.stderr.trim().split('\n')[0] || `exit ${r.exitCode}`
+  } catch (err) {
+    why = String((err as Error)?.message ?? err).split('\n')[0]!
+  }
+  await $.ui.copy({ text: url, surface }).catch(() => {})
+  $.ui.log(`side-panes: could not open the browser (${why}); PR url copied to the clipboard`, { to: 'debug' })
 }
 
 let prBusy = false
@@ -517,7 +533,7 @@ export const register: Register = on => {
                 </Box>
                 {pr.url && (
                   <Box flexDirection="row">
-                    <Button onPress={() => void openUrl($, pr.url!).catch(() => {})}>open in browser ↗</Button>
+                    <Button onPress={(press: any) => void openUrl($, pr.url!, press?.surface).catch(() => {})}>open in browser ↗</Button>
                   </Box>
                 )}
               </Box>

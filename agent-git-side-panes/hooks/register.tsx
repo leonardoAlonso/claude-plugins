@@ -227,6 +227,7 @@ export const workTree = async ($: any, mine: SessionFile[] = []): Promise<string
   return repo ? repo.root : null
 }
 
+let prBranch: string | null = null
 const refreshGit = async ($: any) => {
   const mine: SessionFile[] = await read($, filesAtom)
   const set = (info: GitInfo) =>
@@ -239,6 +240,10 @@ const refreshGit = async ($: any) => {
   const run = (argv: string[]) => $.process.run(argv, { cwd: root })
   const br = await run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'])
   const branch = br.exitCode === 0 ? br.stdout.trim() : 'no commits'
+  if (branch !== prBranch) {
+    prBranch = branch
+    void refreshPr($).catch(() => {})
+  }
   const rel = (f: string) => (f.startsWith(root + '/') ? f.slice(root.length + 1) : f)
   const inRepo = mine.filter(f => f.path.startsWith(root + '/'))
   if (inRepo.length === 0) {
@@ -302,6 +307,13 @@ const refreshPr = async ($: any) => {
       else info = { status: 'error', ...empty, checkedAt: now, error: r.stderr.trim().split('\n')[0] }
     }
     await update($, prAtom, () => info)
+  } catch (err) {
+    await update($, prAtom, () => ({
+      status: 'error' as const,
+      ...empty,
+      checkedAt: Date.now(),
+      error: String((err as Error)?.message ?? err).split('\n')[0],
+    }))
   } finally {
     prBusy = false
   }
@@ -317,7 +329,20 @@ export const register: Register = on => {
     $.clock.every(2000, () => void refreshAgents($).catch(() => {}))
     $.clock.every(3000, () => void refreshGit($).catch(() => {}))
     $.clock.every(10000, () => void refreshPr($).catch(() => {}))
+    prBranch = null
+    prBusy = false
+    await update($, prAtom, () => ({
+      status: 'loading' as const,
+      checks: [],
+      review: { decision: 'NONE' as const, reviewers: [] },
+      checkedAt: 0,
+    }))
     void refreshPr($).catch(() => {})
+    // The first lookup can run before the session dir/gh are ready: retry fast until it answers.
+    $.clock.every(2000, async () => {
+      const cur = await read($, prAtom)
+      if (cur.status === 'loading' || cur.status === 'error') await refreshPr($).catch(() => {})
+    })
     void refreshAgents($).catch(() => {})
     void refreshGit($).catch(() => {})
     return next(e)
